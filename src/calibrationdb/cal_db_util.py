@@ -52,6 +52,23 @@ def _file_differs(new_file, old_file):
     """
     return new_file is not None and old_file is not None and new_file != old_file
 
+def _is_comment(line):
+    """A CSV line starting with '#' is a comment (e.g. a 'GENERATED - do not edit'
+    marker in a generated file), not a parameter row."""
+    return line.lstrip().startswith('#')
+
+
+def _csv_dict_reader(f, delimiter=','):
+    """csv.DictReader over f that skips '#' comment lines (before or after the header)."""
+    return csv.DictReader((line for line in f if not _is_comment(line)), delimiter=delimiter)
+
+
+def _cell(row, key):
+    """Stripped cell text; '' when the column is missing or the row is short
+    (DictReader fills missing cells with None)."""
+    return (row.get(key) or '').strip()
+
+
 def _value_cols(fieldnames):
     """Value_1..Value_N columns of a multi-column CSV, in N order (N = longest vector)."""
     return sorted((c for c in fieldnames if c and c.startswith('Value_') and c[6:].isdigit()),
@@ -190,44 +207,44 @@ def _parse_multicol_row(row):
     """Parse a row from the multi-column CSV format (Value_1 .. Value_N)."""
     parts = [(row.get(c) or '').strip() for c in _value_cols(row)]
     value = ' '.join(p for p in parts if p) or None
-    min_val = float(row['Min']) if row.get('Min', '').strip() else None
-    max_val = float(row['Max']) if row.get('Max', '').strip() else None
+    min_val = float(row['Min']) if _cell(row, 'Min') else None
+    max_val = float(row['Max']) if _cell(row, 'Max') else None
     param = CalibrationParameter(
-        name=row.get('Name', '').strip() or None,
+        name=_cell(row, 'Name') or None,
         value=value,
-        comment=row.get('COMMENT', '').strip() or None,
-        datatype=row.get('DataType', '').strip() or None,
-        unit=row.get('Unit', '').strip() or None,
-        size=row.get('Size', '').strip() or None,
+        comment=_cell(row, 'COMMENT') or None,
+        datatype=_cell(row, 'DataType') or None,
+        unit=_cell(row, 'Unit') or None,
+        size=_cell(row, 'Size') or None,
         min_val=min_val,
         max_val=max_val,
-        description=row.get('Description', '').strip() or None,
+        description=_cell(row, 'Description') or None,
         aliases=None,
         mod_comment=None,
-        who=row.get('Who', '').strip() or None,
-        users=row.get('Users', '').strip() or None,
-        source=row.get('Source', '').strip() or None,
+        who=_cell(row, 'Who') or None,
+        users=_cell(row, 'Users') or None,
+        source=_cell(row, 'Source') or None,
     )
     return param
 
 
 def _parse_standard_row(row):
     """Parse a row from the original single-Value-column CSV format."""
-    min_val = float(row['Min']) if row.get('Min', '').strip() else None
-    max_val = float(row['Max']) if row.get('Max', '').strip() else None
-    raw_value = row.get('Value', '').strip()
+    min_val = float(row['Min']) if _cell(row, 'Min') else None
+    max_val = float(row['Max']) if _cell(row, 'Max') else None
+    raw_value = _cell(row, 'Value')
     return CalibrationParameter(
-        name=row.get('Name', '').strip() or None,
+        name=_cell(row, 'Name') or None,
         value=_canonicalise_value(raw_value) or None,
-        comment=row.get('COMMENT', '').strip() or None,
-        datatype=row.get('DataType', '').strip() or None,
-        unit=row.get('Unit', '').strip() or None,
-        size=row.get('Size', '').strip() or None,
+        comment=_cell(row, 'COMMENT') or None,
+        datatype=_cell(row, 'DataType') or None,
+        unit=_cell(row, 'Unit') or None,
+        size=_cell(row, 'Size') or None,
         min_val=min_val,
         max_val=max_val,
-        description=row.get('Description', '').strip() or None,
-        aliases=row.get('ALIASES', '').strip() or None,
-        mod_comment=row.get('ModificationComment', '').strip() or None,
+        description=_cell(row, 'Description') or None,
+        aliases=_cell(row, 'ALIASES') or None,
+        mod_comment=_cell(row, 'ModificationComment') or None,
         who=None,
         users=None,
         source=None,
@@ -238,7 +255,7 @@ def _load_csv_params(csv_file):
     """Parse a calibration CSV (either format) into {name: CalibrationParameter}."""
     params = {}
     with open(csv_file, 'r', encoding='utf-8-sig') as f:
-        reader = csv.DictReader(f)
+        reader = _csv_dict_reader(f)
         fieldnames = reader.fieldnames or []
         multicol_format = 'Value_1' in fieldnames
         for row in reader:
@@ -1423,7 +1440,7 @@ class CalibrationDatabase:
         multicol = False
         csv_params = {}
         with open(csv_path, 'r', encoding='utf-8-sig') as f:
-            reader = csv.DictReader(f)
+            reader = _csv_dict_reader(f)
             fieldnames = list(reader.fieldnames or [])
             multicol = 'Value_1' in fieldnames
             for row in reader:
@@ -1487,14 +1504,21 @@ class CalibrationDatabase:
                 at = fieldnames.index(value_cols[-1]) + 1
                 fieldnames[at:at] = [f'Value_{i}' for i in range(len(value_cols) + 1, n_need + 1)]
 
-        rows = []
-        with open(csv_path, 'r', encoding='utf-8-sig') as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                rows.append(dict(row))
+        # '#' comment lines are kept where they were: each one is remembered with
+        # the number of data rows before it (-1 = above the header).
+        comments = []
+        data_lines = []
+        with open(csv_path, 'r', encoding='utf-8-sig', newline='') as f:
+            for line in f:
+                if _is_comment(line):
+                    comments.append((sum(1 for l in data_lines if l.strip()) - 1,
+                                     line if line.endswith('\n') else line + '\r\n'))
+                else:
+                    data_lines.append(line)
+        rows = [dict(row) for row in csv.DictReader(data_lines)]
 
         for row in rows:
-            name = row.get('Name', '').strip()
+            name = _cell(row, 'Name')
             if name not in name_to_change:
                 continue
             ch = name_to_change[name]
@@ -1526,10 +1550,23 @@ class CalibrationDatabase:
             new_row['Description'] = db_row.get('Description') or ''
             rows.append(new_row)
 
+        def _emit_comments(pos):
+            for p, line in comments:
+                if p == pos:
+                    f.write(line)
+
+        n_original = sum(1 for l in data_lines if l.strip()) - 1
         with open(csv_path, 'w', encoding='utf-8', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
+            _emit_comments(-1)
             writer.writeheader()
-            writer.writerows(rows)
+            for i, row in enumerate(rows):
+                if i < n_original:
+                    _emit_comments(i)
+                writer.writerow(row)
+            for p, line in comments:      # trailing comments (after the last original row)
+                if p >= max(n_original, 0):
+                    f.write(line)
 
     # ------------------------------------------------------------------
     # History log
@@ -1663,7 +1700,7 @@ class CalibrationDatabase:
 
     def load_from_csv(self, csv_file, prefix='CAL-', delimiter=','):
         with open(csv_file, 'r', encoding='utf-8-sig') as f:
-            reader = csv.DictReader(f, delimiter=delimiter)
+            reader = _csv_dict_reader(f, delimiter=delimiter)
             fieldnames = reader.fieldnames or []
             multicol_format = 'Value_1' in fieldnames
             for row in reader:

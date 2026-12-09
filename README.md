@@ -140,6 +140,13 @@ FanSpdMapX,[0 20 40 60 80 100],,uint8,per,6,0,100,Speed map X axis,
 Both `[0 80]` and `[0, 1, 2]` notation are accepted and stored identically,
 so mixing formats never produces false change detections.
 
+### Comment lines
+
+In either format, a line starting with `#` (above or below the header) is a
+comment, not a parameter. A generated file can therefore carry a marker such as
+`# GENERATED from ... - do not edit`. `sync --to-csv` keeps comment lines where
+they were and appends new rows before a trailing comment.
+
 ## CLI reference
 
 All commands accept a global `--db / -d` flag.  When omitted, `caldb` looks
