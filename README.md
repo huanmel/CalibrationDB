@@ -612,6 +612,46 @@ equivalent).
 
 ---
 
+### `file` — several CSV files in one database
+
+A project often keeps its tunable values in one CSV, while some calibrations are
+generated into their own CSV from another master (e.g. the base command vectors
+of a mode state table) and must not be copied into the project file. Register
+both with the same database, and their changes share one per-parameter history,
+one set of tags, and one diff:
+
+```bash
+caldb file add trigCtl_mode_basecmd_gen.csv --read-only   # generated file
+caldb sync                                                # reads every registered file
+caldb file list
+```
+
+```text
+File                             Mode        Params   State     Last sync
+──────────────────────────────────────────────────────────────────────────────
+rig_cal.csv                      project     42       in sync   2026-12-09 20:54:00
+trigCtl_mode_basecmd_gen.csv     read-only   12       changed   2026-12-09 20:54:00
+```
+
+- Registering the first extra file on a database that was used with one CSV
+  registers that CSV first (as the **project file**) and keeps its sync state —
+  no manual migration. Databases without registered files work exactly as before.
+- `sync`, `status`, `diff` and `review` read all registered files; each file has
+  its own sync hash, and `status` and the stale-CSV warnings name the changed file.
+  `--file` then only selects the database and must be one of its registered files.
+- Every parameter records its file (`show` adds a `File` column when the rows come
+  from more than one file). A parameter that moves to another file is recorded as a
+  `meta` change. **A name found in two files is an error**: `sync` lists the names
+  and their files and applies nothing.
+- A **read-only** file is still synced into the DB, but `sync --to-csv` never writes
+  to it, and `update` / `rename` / `delete` / `restore` of its parameters are
+  refused with the file's name. Parameters added with `caldb add` go to the
+  project file (the first writable registered file).
+- `caldb file add PATH --writable` clears the read-only flag; `caldb file remove PATH`
+  unregisters a file (its parameters are reported as deleted at the next sync).
+
+---
+
 ### `install-hook` — auto-sync on every git commit
 
 Writes a `pre-commit` hook into the current repository so that `caldb sync`
@@ -649,6 +689,10 @@ If multiple pairs exist in the directory, `--db` is required.
 
 ¹ `sync` and `load` create the DB automatically when it doesn't exist yet.
 All other commands require an existing DB.
+
+For a database with registered files (see [`file`](#file--several-csv-files-in-one-database)),
+the CSV column does not apply: all registered files are used, and `--file` must
+name one of them.
 
 ---
 

@@ -28,7 +28,8 @@ pytest                           # run it
 ```
 
 There is no linter or CI config in this repo currently. A `tests/` directory (pytest) exists with
-regression coverage for the multi-column CSV / long-vector behavior (`tests/test_multicol_values.py`);
+regression coverage for the multi-column CSV / long-vector behavior (`tests/test_multicol_values.py`)
+and for several CSV files in one database (`tests/test_multi_file.py`, incl. `typer.testing.CliRunner` tests);
 most of ROADMAP.md item A's other priority areas (CLI integration tests, tag/restore round-trips,
 etc.) are still untested. `caldb --test` (global flag) runs any single command against a real DB
 connection but rolls back the transaction at the end — useful for manually verifying a command's
@@ -45,7 +46,7 @@ Everything lives in `src/calibrationdb/`, split into exactly two files:
   row) and `_validate_value` (Min/Max/DataType/Size constraint checks).
 - **`cal_db_cli.py`** — the `click` CLI. One function per subcommand (`sync`, `review`, `show`,
   `search`, `diff`, `status`, `tag`, `changes`, `log`, `annotate`, `restore`, `add`/`update`/
-  `rename`/`delete`, `load`, `export`, `install-hook`). Path-resolution helpers (`_resolve_db`,
+  `rename`/`delete`, `load`, `export`, `install-hook`, and the `file add|list|remove` sub-app). Path-resolution helpers (`_resolve_db`,
   `_resolve_pair`) implement the DB/CSV auto-detection rules documented in the README; keep new
   commands consistent with that pattern rather than adding ad-hoc path handling.
 
@@ -64,6 +65,14 @@ Everything lives in `src/calibrationdb/`, split into exactly two files:
   at last sync (`get_sync_status`), and a `db_changed` timestamp set whenever a CLI write
   (`add`/`update`/`delete`/`rename`) touches the DB without going through a CSV sync. Comparing
   these two is what drives `caldb status`'s exit codes and `sync`'s auto-detected direction.
+- `_caldb_files` — CSV files registered with `caldb file add` (path relative to the DB's
+  folder, ReadOnly flag, per-file hash/sync time). **Empty = classic single-file DB**, tracked
+  by `csv_hash`/`csv_path` in `_caldb_meta` as before. With registered files, `compute_diff` /
+  `sync_from_csv` with `csv_file=None` read all of them via `load_registered_params`
+  (duplicate name → `DuplicateParameterError`), each parameter's file is stored in
+  `calibration.CsvFile`, and the CLI picks the mode with `_check_file_arg`. Edits of a
+  parameter in a read-only file raise `ReadOnlyParameterError` (`_check_writable`);
+  `main()` prints any `CalDbError` and exits 1.
 - `_caldb_tags` — named snapshots (`caldb tag`). `get_parameters_at_tag` reconstructs
   point-in-time state by taking, for each parameter, the latest history row at or before the
   tag's timestamp — this is also what `restore --at TAG` and `show --at TAG` build on.

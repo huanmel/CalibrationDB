@@ -13,7 +13,8 @@ from rich.table import Table
 from rich.text import Text
 
 from .cal_db_util import (
-    CalibrationDatabase, CalibrationParameter, _canonicalise_value, _format_meta_diff, _load_csv_params,
+    CalDbError, CalibrationDatabase, CalibrationParameter, ReadOnlyParameterError,
+    _canonicalise_value, _format_meta_diff, _load_csv_params,
 )
 
 # Fixed (large) width so rich never shrinks/crops columns to fit the detected
@@ -150,20 +151,55 @@ def _resolve_pair(db, csv_file, allow_new_db=False):
     raise typer.BadParameter("No .db file found. Provide --db <path>.")
 
 
+def _fmt_ts(ts):
+    return ts[:19].replace('T', ' ') if ts else 'never'
+
+
 def _warn_if_unsynced(db_path):
-    """Print a warning if the CSV associated with db_path has changed since last sync."""
-    csv_path = os.path.splitext(db_path)[0] + '.csv'
-    if not os.path.exists(csv_path):
+    """Print a warning for each CSV of db_path that has changed since last sync."""
+    if not os.path.exists(db_path):
         return
     db = CalibrationDatabase(db_path)
-    in_sync, last_sync_time = db.get_sync_status(csv_path)
-    db.close()
+    try:
+        if db.is_multi_file():
+            for st in db.get_file_statuses():
+                if not st['exists']:
+                    msg = f"registered file {st['path']} not found"
+                elif st['in_sync'] is False:
+                    msg = f"{st['path']} has changed since last sync ({_fmt_ts(st['sync_time'])})"
+                elif st['in_sync'] is None:
+                    msg = f"{st['path']} has never been synced"
+                else:
+                    continue
+                click.secho(f"Warning: {msg}. Run 'caldb sync' first.", fg='yellow', err=True)
+            return
+        csv_path = os.path.splitext(db_path)[0] + '.csv'
+        if not os.path.exists(csv_path):
+            return
+        in_sync, last_sync_time = db.get_sync_status(csv_path)
+    finally:
+        db.close()
     if in_sync is False:
-        ts = last_sync_time[:19].replace('T', ' ') if last_sync_time else 'never'
         click.secho(
-            f"Warning: CSV has changed since last sync ({ts}). Run 'caldb sync' first.",
+            f"Warning: CSV has changed since last sync ({_fmt_ts(last_sync_time)}). "
+            f"Run 'caldb sync' first.",
             fg='yellow', err=True,
         )
+
+
+def _check_file_arg(db, file_arg):
+    """Multi-file DB: --file only selects the database, so it must be one of its
+    registered files (all of them are read). Returns True for a multi-file DB."""
+    if not db.is_multi_file():
+        return False
+    if file_arg and db.find_file(file_arg) is None:
+        names = ', '.join(f['path'] for f in db.list_files())
+        db.close()
+        raise typer.BadParameter(
+            f"'{file_arg}' is not registered with {os.path.basename(db.db_file)} "
+            f"(registered: {names}). Use 'caldb file add' to register it."
+        )
+    return True
 
 
 def _git_file_status(path):
@@ -340,9 +376,10 @@ def review(
 
     See also: caldb annotate  -- retroactively label changes already in history
     """
-    db_path, file = _resolve_pair(ctx.obj['db'], file)
+    db_path, csv_path = _resolve_pair(ctx.obj['db'], file)
     db = CalibrationDatabase(db_path, test_mode=ctx.obj['test'])
-    diff = db.compute_diff(file)
+    multi = _check_file_arg(db, file)
+    diff = db.compute_diff(None if multi else csv_path)
 
     added   = diff['added']
     changed = diff['changed']
@@ -488,12 +525,16 @@ def sync(
     """
     db_path, csv_path = _resolve_pair(ctx.obj['db'], file, allow_new_db=True)
     db = CalibrationDatabase(db_path, test_mode=ctx.obj['test'])
+    multi = _check_file_arg(db, file)
 
     # Auto-detect direction unless --to-csv was given explicitly
     if not to_csv:
-        csv_in_sync, _ = db.get_sync_status(csv_path)
+        if multi:
+            csv_changed = any(st['in_sync'] is not True for st in db.get_file_statuses())
+        else:
+            csv_in_sync, _ = db.get_sync_status(csv_path)
+            csv_changed = csv_in_sync is False
         db_changed_time = db.get_db_changed_time()
-        csv_changed = csv_in_sync is False
         db_changed  = db_changed_time is not None
 
         if db_changed and not csv_changed:
@@ -509,112 +550,153 @@ def sync(
             ctx.exit(3)
 
     if to_csv:
-        if not os.path.exists(csv_path):
-            click.echo(f"CSV not found: {csv_path}")
+        if multi:
+            targets = []
+            for f in db.list_files():
+                if f['read_only']:
+                    click.echo(f"Skipping read-only file: {f['path']}")
+                else:
+                    targets.append((f['path'], f['abs_path'], f['path']))
+        else:
+            targets = [(os.path.basename(csv_path), csv_path, None)]
+        try:
+            _sync_to_csv(ctx, db, targets, multi, dry_run)
+        finally:
             db.close()
-            ctx.exit(1)
-
-        # Git guard: warn if CSV has uncommitted changes
-        git_st = _git_file_status(csv_path)
-        if git_st in ('modified', 'both'):
-            click.secho(
-                f"Warning: {os.path.basename(csv_path)} has uncommitted changes in git.",
-                fg='yellow', err=True,
-            )
-            if not click.confirm("Overwrite anyway?", default=False):
-                db.close()
-                return
-
-        diff = db.compute_db_to_csv_diff(csv_path)
-        n_changed  = len(diff['changed'])
-        n_add      = len(diff['to_add'])
-        n_del_warn = len(diff['to_delete'])
-
-        if n_changed == 0 and n_add == 0:
-            if n_del_warn:
-                click.echo(
-                    f"Nothing to write back -- {n_del_warn} CSV row(s) not in active DB "
-                    f"(soft-deleted or not yet synced)."
-                )
-            else:
-                click.echo("Nothing to write back -- CSV matches DB.")
-            if not dry_run and not ctx.obj['test']:
-                db.store_csv_hash(csv_path)
-            db.close()
-            return
-
-        tag = '[DRY RUN] ' if dry_run else ''
-        click.echo(
-            f"{tag}DB -> CSV: {n_add} to add, {n_changed} to update"
-            + (f", {n_del_warn} CSV-only row(s) left as-is" if n_del_warn else '')
-        )
-
-        if dry_run or ctx.obj['test']:
-            if diff['changed']:
-                click.echo("\nUPDATE:")
-                for ch in diff['changed']:
-                    click.echo(f"  ~ {ch['name']}:  {ch['csv_value']}  ->  {ch['db_value']}")
-            if diff['to_add']:
-                click.echo("\nADD to CSV:")
-                for r in diff['to_add']:
-                    click.echo(f"  + {r['Name']}  ({r.get('Value')})")
-            if diff['to_delete']:
-                click.echo("\nCSV-only (not in active DB -- left as-is):")
-                for n in diff['to_delete']:
-                    click.echo(f"  ? {n}")
-            db.close()
-            return
-
-        # Interactive per-change confirmation
-        items = (
-            [('UPDATE', ch['name'], f"{ch['csv_value']} -> {ch['db_value']}")
-             for ch in diff['changed']] +
-            [('ADD',    r['Name'],  f"value: {r.get('Value')}")
-             for r in diff['to_add']]
-        )
-
-        accepted = set()
-        accept_all = False
-        click.echo("\nConfirm each change  (y=yes  n=skip  a=accept all  q=quit):\n")
-        for ctype, name, detail in items:
-            if accept_all:
-                accepted.add(name)
-                continue
-            click.echo(f"  {ctype:6s}  {name}  ({detail})")
-            raw = click.prompt("  ", default='y', show_default=False,
-                               prompt_suffix='[y/n/a/q] > ').strip().lower()
-            if raw == 'q':
-                break
-            if raw == 'a':
-                accept_all = True
-                accepted.add(name)
-            elif raw in ('y', ''):
-                accepted.add(name)
-
-        if not accepted:
-            click.echo("\nNothing accepted -- CSV unchanged.")
-            db.close()
-            return
-
-        diff['changed'] = [ch for ch in diff['changed'] if ch['name'] in accepted]
-        diff['to_add']  = [r  for r  in diff['to_add']  if r['Name']  in accepted]
-
-        db.write_back_to_csv(csv_path, diff)
-        db.store_csv_hash(csv_path)
-        click.echo(
-            f"\nWrote back: {len(diff['to_add'])} added, "
-            f"{len(diff['changed'])} updated -> {os.path.basename(csv_path)}"
-        )
+        return
 
     else:
         # Default: CSV -> DB
         added, changed, deleted, meta_updated = db.sync_from_csv(
-            csv_path, prefix=prefix, sync_comment=comment, dry_run=dry_run,
+            None if multi else csv_path,
+            prefix=prefix, sync_comment=comment, dry_run=dry_run,
         )
+        if multi:
+            click.echo("Files: " + ', '.join(
+                f['path'] + (' (read-only)' if f['read_only'] else '') for f in db.list_files()))
         _print_sync_report(added, changed, deleted,
                            meta_updated=meta_updated, dry_run=dry_run)
 
     db.close()
+
+
+def _sync_to_csv(ctx, db, targets, multi, dry_run):
+    """DB -> CSV half of 'caldb sync'.
+
+    targets: [(label, csv_path, registered_file_or_None), ...] -- the writable
+    CSV files; a multi-file DB writes each file only the parameters it owns.
+    """
+    def _mark_synced():
+        if dry_run or ctx.obj['test']:
+            return
+        if multi:
+            db.store_file_hashes([rel for _, _, rel in targets])
+        else:
+            db.store_csv_hash(targets[0][1])
+
+    if not targets:
+        click.echo("No writable CSV file registered -- nothing to write back.")
+        return
+
+    for label, path, _ in targets:
+        if not os.path.exists(path):
+            click.echo(f"CSV not found: {path}")
+            ctx.exit(1)
+
+    # Git guard: warn if a CSV has uncommitted changes
+    dirty = [label for label, path, _ in targets if _git_file_status(path) in ('modified', 'both')]
+    if dirty:
+        click.secho(
+            f"Warning: {', '.join(dirty)} {'has' if len(dirty) == 1 else 'have'} "
+            f"uncommitted changes in git.",
+            fg='yellow', err=True,
+        )
+        if not click.confirm("Overwrite anyway?", default=False):
+            return
+
+    diffs = [(label, path, db.compute_db_to_csv_diff(path, file=rel))
+             for label, path, rel in targets]
+    n_changed  = sum(len(d['changed'])   for _, _, d in diffs)
+    n_add      = sum(len(d['to_add'])    for _, _, d in diffs)
+    n_del_warn = sum(len(d['to_delete']) for _, _, d in diffs)
+
+    def _where(label):
+        return f"  [{label}]" if multi else ''
+
+    if n_changed == 0 and n_add == 0:
+        if n_del_warn:
+            click.echo(
+                f"Nothing to write back -- {n_del_warn} CSV row(s) not in active DB "
+                f"(soft-deleted or not yet synced)."
+            )
+        else:
+            click.echo("Nothing to write back -- CSV matches DB.")
+        _mark_synced()
+        return
+
+    tag = '[DRY RUN] ' if dry_run else ''
+    click.echo(
+        f"{tag}DB -> CSV: {n_add} to add, {n_changed} to update"
+        + (f", {n_del_warn} CSV-only row(s) left as-is" if n_del_warn else '')
+    )
+
+    if dry_run or ctx.obj['test']:
+        for label, _, diff in diffs:
+            if diff['changed']:
+                click.echo("\nUPDATE:")
+                for ch in diff['changed']:
+                    click.echo(f"  ~ {ch['name']}:  {ch['csv_value']}  ->  {ch['db_value']}{_where(label)}")
+            if diff['to_add']:
+                click.echo("\nADD to CSV:")
+                for r in diff['to_add']:
+                    click.echo(f"  + {r['Name']}  ({r.get('Value')}){_where(label)}")
+            if diff['to_delete']:
+                click.echo("\nCSV-only (not in active DB -- left as-is):")
+                for n in diff['to_delete']:
+                    click.echo(f"  ? {n}{_where(label)}")
+        return
+
+    # Interactive per-change confirmation
+    items = []
+    for label, _, diff in diffs:
+        items += [('UPDATE', ch['name'], f"{ch['csv_value']} -> {ch['db_value']}", label)
+                  for ch in diff['changed']]
+        items += [('ADD', r['Name'], f"value: {r.get('Value')}", label)
+                  for r in diff['to_add']]
+
+    accepted = set()
+    accept_all = False
+    click.echo("\nConfirm each change  (y=yes  n=skip  a=accept all  q=quit):\n")
+    for ctype, name, detail, label in items:
+        if accept_all:
+            accepted.add(name)
+            continue
+        click.echo(f"  {ctype:6s}  {name}  ({detail}){_where(label)}")
+        raw = click.prompt("  ", default='y', show_default=False,
+                           prompt_suffix='[y/n/a/q] > ').strip().lower()
+        if raw == 'q':
+            break
+        if raw == 'a':
+            accept_all = True
+            accepted.add(name)
+        elif raw in ('y', ''):
+            accepted.add(name)
+
+    if not accepted:
+        click.echo("\nNothing accepted -- CSV unchanged.")
+        return
+
+    for label, path, diff in diffs:
+        diff['changed'] = [ch for ch in diff['changed'] if ch['name'] in accepted]
+        diff['to_add']  = [r  for r  in diff['to_add']  if r['Name']  in accepted]
+        if not diff['changed'] and not diff['to_add']:
+            continue
+        db.write_back_to_csv(path, diff)
+        click.echo(
+            f"\nWrote back: {len(diff['to_add'])} added, "
+            f"{len(diff['changed'])} updated -> {label}"
+        )
+    _mark_synced()
 
 
 @app.command(rich_help_panel='Sync & Load')
@@ -685,6 +767,12 @@ def _print_param_rows(rows, compact, table=False):
         } for r in rows]
 
         columns = [('name', 'Name'), ('value', 'Value')]
+        # File column only when the rows come from more than one CSV file
+        files = {r.get('CsvFile') for r in rows}
+        if len(files) > 1:
+            for tr, r in zip(trows, rows):
+                tr['file'] = r.get('CsvFile') or ''
+            columns.append(('file', 'File'))
         if any(r['type']  for r in trows): columns.append(('type',  'DataType'))
         if any(r['unit']  for r in trows): columns.append(('unit',  'Unit'))
         if any(r['range'] for r in trows): columns.append(('range', 'Range'))
@@ -712,6 +800,8 @@ def _print_param_rows(rows, compact, table=False):
         if r.get('Who') or r.get('Source'):
             who_src = '  /  '.join(x for x in [r.get('Who'), r.get('Source')] if x)
             click.echo(f"  who/src:  {who_src}")
+        if r.get('CsvFile'):
+            click.echo(f"  file:     {r['CsvFile']}")
         click.echo()
 
 
@@ -930,11 +1020,15 @@ def restore(
         for item in diff:
             if item['name'] not in accepted:
                 continue
-            ok = db.restore_parameter(
-                item['name'], item['target'],
-                to_comment=item['target_comment'],
-                restore_comment=restore_msg,
-            )
+            try:
+                ok = db.restore_parameter(
+                    item['name'], item['target'],
+                    to_comment=item['target_comment'],
+                    restore_comment=restore_msg,
+                )
+            except ReadOnlyParameterError as e:
+                click.secho(f"  Skipped: {e}", fg='yellow', err=True)
+                continue
             if ok:
                 click.echo(f"  Restored: {item['name']}  {item['current']} -> {item['target']}")
                 count += 1
@@ -985,7 +1079,14 @@ def status(
     """
     db_path, csv_path = _resolve_pair(ctx.obj['db'], file)
     db = CalibrationDatabase(db_path, test_mode=ctx.obj['test'])
-    csv_in_sync, last_sync_time = db.get_sync_status(csv_path)
+    multi = _check_file_arg(db, file)
+    file_statuses = db.get_file_statuses() if multi else []
+    if multi:
+        sync_times = [st['sync_time'] for st in file_statuses if st['sync_time']]
+        last_sync_time = max(sync_times) if sync_times else None
+        csv_in_sync = None if not sync_times else all(st['in_sync'] for st in file_statuses)
+    else:
+        csv_in_sync, last_sync_time = db.get_sync_status(csv_path)
     db_changed_time = db.get_db_changed_time()
     db.close()
 
@@ -1017,13 +1118,29 @@ def status(
         )
         exit_code = 3
 
+    if multi:
+        width = max(len(st['path']) for st in file_statuses)
+        for st in file_statuses:
+            if not st['exists']:
+                state = 'MISSING'
+            elif st['in_sync'] is None:
+                state = 'never synced'
+            elif st['in_sync']:
+                state = f"in sync  (last sync: {_fmt_ts(st['sync_time'])})"
+            else:
+                state = f"changed since last sync ({_fmt_ts(st['sync_time'])})"
+            ro = '  [read-only]' if st['read_only'] else ''
+            click.echo(f"  {st['path']:<{width}}  {state}{ro}")
+
     _GIT_LABELS = {
         'modified':  'modified (not staged)',
         'staged':    'staged for commit',
         'both':      'modified and staged',
         'untracked': 'untracked',
     }
-    for label, fpath in [('CSV', csv_path), ('DB ', db_path)]:
+    git_targets = ([(st['path'], st['abs_path']) for st in file_statuses if st['exists']]
+                   if multi else [('CSV', csv_path)])
+    for label, fpath in git_targets + [('DB ', db_path)]:
         st = _git_file_status(fpath)
         if st and st != 'clean':
             click.echo(f"{label} git:  {_GIT_LABELS.get(st, st)}")
@@ -1131,10 +1248,14 @@ def diff(
     else:
         # Default: current CSV vs current DB
         old_label, new_label = 'DB', 'CSV'
-        db_path, csv_path = _resolve_pair(ctx.obj['db'], file[0] if file else None)
+        file_arg = file[0] if file else None
+        db_path, csv_path = _resolve_pair(ctx.obj['db'], file_arg)
         db = CalibrationDatabase(db_path, test_mode=ctx.obj['test'])
-        d = db.compute_diff(csv_path)
-        db.close()
+        multi = _check_file_arg(db, file_arg)
+        try:
+            d = db.compute_diff(None if multi else csv_path)
+        finally:
+            db.close()
         changed = d['changed']
         old_only = [{'name': p['name'], 'value': p['old_value']} for p in d['deleted']]
         new_only = [{'name': p.name, 'value': p.value} for p in d['added']]
@@ -1749,6 +1870,105 @@ def annotate(
         click.echo(f"Updated {n} history row(s) -> \"{message}\"")
 
 
+file_app = typer.Typer(
+    no_args_is_help=True,
+    help='Track several CSV files in one database (a project file plus generated files).',
+    context_settings={'help_option_names': ['-h', '--help']},
+)
+app.add_typer(file_app, name='file', rich_help_panel='Setup')
+
+
+@file_app.command('add')
+def file_add(
+    ctx: typer.Context,
+    path: str = typer.Argument(..., help='CSV file to register'),
+    read_only: bool = typer.Option(
+        False, '--read-only/--writable',
+        help='Generated file: synced into the DB, but never written by "sync --to-csv" '
+             'and its parameters cannot be edited via the CLI',
+    ),
+):
+    """Register a CSV file with the database (or change its read-only flag).
+
+    \b
+    Once a database has registered files, 'sync', 'status', 'diff' and 'review'
+    read all of them as one set; every parameter remembers its file, and a name
+    found in two files is an error. Registering a second file on a database used
+    with one CSV registers that CSV first (as the project file), automatically.
+
+    \b
+    Examples:
+      caldb file add trigCtl_mode_basecmd_gen.csv --read-only
+      caldb -d rig.db file add rig.csv
+    """
+    db_path = _resolve_db(ctx.obj['db'])
+    db = CalibrationDatabase(db_path)
+    try:
+        was = db.find_file(path)
+        entry, legacy = db.register_file(path, read_only=read_only)
+        counts = db.file_param_counts()
+    finally:
+        db.close()
+    if legacy:
+        click.echo(f"Registered existing project file: {legacy['path']}  "
+                   f"({counts.get(legacy['path'], 0)} parameter(s))")
+    mode = 'read-only' if entry['read_only'] else 'writable'
+    if was:
+        click.echo(f"Updated: {entry['path']}  ({mode})")
+    else:
+        click.echo(f"Registered: {entry['path']}  ({mode})")
+        click.echo("Run 'caldb sync' to record its parameters.")
+
+
+@file_app.command('list')
+def file_list(ctx: typer.Context):
+    """List the registered CSV files, their parameters and sync state."""
+    db_path = _resolve_db(ctx.obj['db'])
+    db = CalibrationDatabase(db_path)
+    statuses = db.get_file_statuses()
+    counts = db.file_param_counts()
+    primary = db.primary_file()
+    db.close()
+    if not statuses:
+        click.echo("No files registered -- single-file database "
+                   "(its CSV is the one with the same name). See 'caldb file add'.")
+        return
+    rows = []
+    for st in statuses:
+        if not st['exists']:
+            state = 'MISSING'
+        elif st['in_sync'] is None:
+            state = 'never synced'
+        else:
+            state = 'in sync' if st['in_sync'] else 'changed'
+        role = 'read-only' if st['read_only'] else (
+            'project' if primary and primary['path'] == st['path'] else 'writable')
+        rows.append({'path': st['path'], 'role': role,
+                     'params': str(counts.get(st['path'], 0)), 'state': state,
+                     'sync': _fmt_ts(st['sync_time'])})
+    _print_table([('path', 'File'), ('role', 'Mode'), ('params', 'Params'),
+                  ('state', 'State'), ('sync', 'Last sync')], rows)
+
+
+@file_app.command('remove')
+def file_remove(
+    ctx: typer.Context,
+    path: str = typer.Argument(..., help='Registered CSV file to remove'),
+):
+    """Unregister a CSV file. Its parameters stay in the DB; the next sync
+    reports them as deleted unless another registered file has them."""
+    db_path = _resolve_db(ctx.obj['db'])
+    db = CalibrationDatabase(db_path)
+    entry = db.unregister_file(path)
+    counts = db.file_param_counts()
+    db.close()
+    if entry is None:
+        raise typer.BadParameter(f"'{path}' is not registered.")
+    n = counts.get(entry['path'], 0)
+    click.echo(f"Removed: {entry['path']}"
+               + (f"  ({n} parameter(s) will be reported as deleted at the next sync)" if n else ''))
+
+
 @app.command('install-hook', rich_help_panel='Setup')
 def install_hook():
     """Install a git pre-commit hook that auto-syncs DB files for staged CSVs."""
@@ -1794,6 +2014,10 @@ def main():
         app()
     except click.exceptions.Abort:
         click.echo('Aborted!', err=True)
+        raise SystemExit(1)
+    except CalDbError as e:
+        # duplicate names across files, edits of read-only (generated) files, ...
+        click.secho(f"Error: {e}", fg='red', err=True)
         raise SystemExit(1)
 
 

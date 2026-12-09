@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import hashlib
 import json
@@ -6,11 +7,50 @@ import fnmatch
 from datetime import datetime
 from collections import namedtuple
 
+# file: the registered CSV the parameter comes from (path relative to the DB's
+# folder, see CalibrationDatabase.register_file); None for single-file databases.
 CalibrationParameter = namedtuple('CalibrationParameter', [
     'name', 'value', 'comment', 'datatype', 'unit', 'size',
     'min_val', 'max_val', 'description', 'aliases', 'mod_comment',
-    'who', 'users', 'source'
-], defaults=(None,) * 14)
+    'who', 'users', 'source', 'file'
+], defaults=(None,) * 15)
+
+
+class CalDbError(Exception):
+    """A user-facing error (the CLI prints the message and exits with 1)."""
+
+
+class DuplicateParameterError(CalDbError):
+    """The same parameter name appears in more than one registered CSV file."""
+
+    def __init__(self, duplicates):
+        self.duplicates = duplicates   # {name: [file, file, ...]}
+        lines = [f"  {n}: {', '.join(files)}" for n, files in sorted(duplicates.items())]
+        super().__init__(
+            f"{len(duplicates)} parameter name(s) found in more than one file "
+            f"(nothing was synced):\n" + '\n'.join(lines)
+        )
+
+
+class ReadOnlyParameterError(CalDbError):
+    """A CLI edit of a parameter that belongs to a read-only (generated) CSV file."""
+
+    def __init__(self, name, file):
+        self.name = name
+        self.file = file
+        super().__init__(
+            f"'{name}' belongs to the read-only file '{file}' -- "
+            f"change it in that file's source and run 'caldb sync'."
+        )
+
+
+def _file_differs(new_file, old_file):
+    """True if a parameter moved between two registered files.
+
+    None on either side means 'no file recorded' (single-file database, or a
+    parameter not yet assigned) -- that is not a change.
+    """
+    return new_file is not None and old_file is not None and new_file != old_file
 
 def _value_cols(fieldnames):
     """Value_1..Value_N columns of a multi-column CSV, in N order (N = longest vector)."""
@@ -137,10 +177,13 @@ def _format_meta_diff(new_obj, old_obj):
     b = _normalize_record(new_obj)
     a = _normalize_record(old_obj)
     def _s(v): return '' if v is None else str(v)
-    return ' | '.join(
+    parts = [
         f"{lbl}: {_s(a[key])} -> {_s(b[key])}"
         for lbl, key in _META_FIELDS if _s(a[key]) != _s(b[key])
-    )
+    ]
+    if _file_differs(b['file'], a['file']):
+        parts.append(f"File: {a['file']} -> {b['file']}")
+    return ' | '.join(parts)
 
 
 def _parse_multicol_row(row):
@@ -213,7 +256,7 @@ def _normalize_record(obj):
             'value': obj.value, 'comment': obj.comment, 'datatype': obj.datatype,
             'unit': obj.unit, 'size': obj.size, 'min_val': obj.min_val, 'max_val': obj.max_val,
             'description': obj.description, 'who': obj.who, 'users': obj.users,
-            'source': obj.source,
+            'source': obj.source, 'file': obj.file,
         }
     return {
         'value': obj.get('Value'), 'comment': obj.get('COMMENT'), 'datatype': obj.get('DataType'),
@@ -221,6 +264,7 @@ def _normalize_record(obj):
         'min_val': obj.get('Min'), 'max_val': obj.get('Max'),
         'description': obj.get('Description'), 'who': obj.get('Who'),
         'users': obj.get('Users'), 'source': obj.get('Source'),
+        'file': obj.get('CsvFile'),
     }
 
 
@@ -260,6 +304,7 @@ class CalibrationDatabase:
             'Who TEXT',
             'Users TEXT',
             'Source TEXT',
+            'CsvFile TEXT',   # registered file the parameter comes from (multi-file DBs)
         ]:
             try:
                 cur.execute(f'ALTER TABLE calibration ADD COLUMN {col_def}')
@@ -292,7 +337,203 @@ class CalibrationDatabase:
                 comment        TEXT
             )
         ''')
+        # CSV files of a multi-file database (empty = classic single-file DB,
+        # whose one CSV is tracked by csv_hash/csv_path in _caldb_meta).
+        # Path is relative to the DB's folder, '/'-separated.
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS _caldb_files (
+                Path     TEXT PRIMARY KEY,
+                ReadOnly INTEGER DEFAULT 0,
+                Ord      INTEGER,
+                CsvHash  TEXT,
+                SyncTime TEXT
+            )
+        ''')
         self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # Registered CSV files (multi-file databases)
+    # ------------------------------------------------------------------
+
+    @property
+    def db_dir(self):
+        return os.path.dirname(os.path.abspath(self.db_file))
+
+    def _rel_path(self, path):
+        """Path as stored in _caldb_files: relative to the DB's folder, '/'-separated
+        (absolute when it is on another drive)."""
+        abs_path = os.path.abspath(path)
+        try:
+            rel = os.path.relpath(abs_path, self.db_dir)
+        except ValueError:   # different drive on Windows
+            rel = abs_path
+        return rel.replace(os.sep, '/')
+
+    def _abs_path(self, rel):
+        return os.path.normpath(os.path.join(self.db_dir, rel))
+
+    def list_files(self):
+        """Registered CSV files in registration order (empty for a single-file DB).
+
+        Returns [{'path', 'abs_path', 'read_only', 'hash', 'sync_time'}, ...].
+        """
+        cur = self.conn.cursor()
+        cur.execute('SELECT Path, ReadOnly, CsvHash, SyncTime FROM _caldb_files ORDER BY Ord, Path')
+        return [
+            {'path': p, 'abs_path': self._abs_path(p), 'read_only': bool(ro),
+             'hash': h, 'sync_time': t}
+            for p, ro, h, t in cur.fetchall()
+        ]
+
+    def is_multi_file(self):
+        return bool(self.list_files())
+
+    def find_file(self, path):
+        """The registered file entry for path (any spelling of it), or None."""
+        target = os.path.normcase(os.path.abspath(path))
+        for f in self.list_files():
+            if os.path.normcase(f['abs_path']) == target:
+                return f
+        return None
+
+    def primary_file(self):
+        """The project file: first registered file that is not read-only, or None.
+        CLI-added parameters (and parameters without a file) belong to it."""
+        return next((f for f in self.list_files() if not f['read_only']), None)
+
+    def _legacy_csv(self):
+        """The CSV a single-file database was synced with, if it can be found."""
+        candidates = [os.path.splitext(self.db_file)[0] + '.csv']
+        cur = self.conn.cursor()
+        cur.execute("SELECT value FROM _caldb_meta WHERE key = 'csv_path'")
+        row = cur.fetchone()
+        if row and row[0]:
+            candidates += [row[0], os.path.join(self.db_dir, row[0])]
+        return next((c for c in candidates if os.path.isfile(c)), None)
+
+    def register_file(self, path, read_only=False):
+        """Register a CSV file with this database (or change its read-only flag).
+
+        Registering the first file of a database that was used single-file
+        (it has parameters, or a recorded sync) first registers that
+        database's own CSV, carries over its sync hash, and assigns all
+        existing parameters to it -- so old databases need no manual migration.
+
+        Returns (entry, legacy_entry) -- legacy_entry is the auto-registered
+        old CSV, or None.
+        """
+        if not os.path.isfile(path):
+            raise CalDbError(f"File not found: {path}")
+        cur = self.conn.cursor()
+        existing = self.find_file(path)
+        if existing:
+            cur.execute('UPDATE _caldb_files SET ReadOnly = ? WHERE Path = ?',
+                        (int(read_only), existing['path']))
+            self.conn.commit()
+            return self.find_file(path), None
+
+        legacy_entry = None
+        if not self.list_files():
+            cur.execute('SELECT COUNT(*) FROM calibration')
+            has_params = cur.fetchone()[0] > 0
+            cur.execute("SELECT key, value FROM _caldb_meta WHERE key IN ('csv_hash', 'csv_sync_time')")
+            meta = dict(cur.fetchall())
+            legacy = self._legacy_csv() if (has_params or meta) else None
+            if legacy:
+                legacy_rel = self._rel_path(legacy)
+                is_same = legacy_rel == self._rel_path(path)
+                cur.execute(
+                    'INSERT INTO _caldb_files (Path, ReadOnly, Ord, CsvHash, SyncTime) '
+                    'VALUES (?, ?, 0, ?, ?)',
+                    (legacy_rel, int(read_only) if is_same else 0,
+                     meta.get('csv_hash'), meta.get('csv_sync_time')),
+                )
+                cur.execute('UPDATE calibration SET CsvFile = ? WHERE CsvFile IS NULL',
+                            (legacy_rel,))
+                self.conn.commit()
+                if is_same:
+                    return self.find_file(path), None
+                legacy_entry = self.find_file(legacy)
+
+        cur.execute('SELECT COALESCE(MAX(Ord), -1) + 1 FROM _caldb_files')
+        ord_ = cur.fetchone()[0]
+        cur.execute('INSERT INTO _caldb_files (Path, ReadOnly, Ord) VALUES (?, ?, ?)',
+                    (self._rel_path(path), int(read_only), ord_))
+        self.conn.commit()
+        return self.find_file(path), legacy_entry
+
+    def unregister_file(self, path):
+        """Remove a file from the registry. Its parameters stay in the DB (the
+        next sync reports them as deleted, unless another file has them).
+        Returns the removed entry, or None if path was not registered."""
+        entry = self.find_file(path)
+        if entry:
+            self.conn.execute('DELETE FROM _caldb_files WHERE Path = ?', (entry['path'],))
+            self.conn.commit()
+        return entry
+
+    def file_param_counts(self):
+        """{file path: number of active parameters} (None key = no file recorded)."""
+        cur = self.conn.cursor()
+        cur.execute('SELECT CsvFile, COUNT(*) FROM calibration '
+                    'WHERE Deleted = 0 OR Deleted IS NULL GROUP BY CsvFile')
+        return dict(cur.fetchall())
+
+    def load_registered_params(self):
+        """Read every registered CSV into one {name: CalibrationParameter} (each
+        tagged with its file). Raises DuplicateParameterError if a name is in more
+        than one file, CalDbError if a registered file is missing."""
+        params, owner, dups = {}, {}, {}
+        for f in self.list_files():
+            if not os.path.isfile(f['abs_path']):
+                raise CalDbError(f"Registered file not found: {f['path']} ({f['abs_path']})")
+            for name, p in _load_csv_params(f['abs_path']).items():
+                if name in params:
+                    dups.setdefault(name, [owner[name]]).append(f['path'])
+                    continue
+                params[name] = p._replace(file=f['path'])
+                owner[name] = f['path']
+        if dups:
+            raise DuplicateParameterError(dups)
+        return params
+
+    def get_file_statuses(self):
+        """Per registered file: in_sync True (unchanged since last sync), False
+        (changed), or None (never synced, or file missing).
+
+        Returns [{'path', 'abs_path', 'read_only', 'in_sync', 'exists', 'sync_time'}, ...].
+        """
+        out = []
+        for f in self.list_files():
+            exists = os.path.isfile(f['abs_path'])
+            in_sync = None
+            if exists and f['hash']:
+                in_sync = self._csv_hash(f['abs_path']) == f['hash']
+            out.append({**f, 'in_sync': in_sync, 'exists': exists})
+        return out
+
+    def store_file_hashes(self, paths=None):
+        """Record the current hash of registered files (all when paths is None) as
+        their synced state, and clear the 'DB changed via CLI' marker."""
+        cur = self.conn.cursor()
+        now = datetime.now().isoformat()
+        for f in self.list_files():
+            if paths is not None and f['path'] not in paths:
+                continue
+            cur.execute('UPDATE _caldb_files SET CsvHash = ?, SyncTime = ? WHERE Path = ?',
+                        (self._csv_hash(f['abs_path']), now, f['path']))
+        cur.execute("DELETE FROM _caldb_meta WHERE key = 'db_changed'")
+        self.conn.commit()
+
+    def _check_writable(self, cur, name):
+        """Raise ReadOnlyParameterError if the parameter belongs to a read-only file."""
+        cur.execute('''
+            SELECT f.Path FROM calibration c JOIN _caldb_files f ON f.Path = c.CsvFile
+            WHERE c.Name = ? AND f.ReadOnly = 1
+        ''', (name,))
+        row = cur.fetchone()
+        if row:
+            raise ReadOnlyParameterError(name, row[0])
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -338,6 +579,7 @@ class CalibrationDatabase:
         if not row:
             print(f"  '{name}': not found or deleted.")
             return False
+        self._check_writable(cur, name)
         old_value, old_comment = row
         if _normalise_value(old_value) == _normalise_value(to_value):
             return False
@@ -425,7 +667,7 @@ class CalibrationDatabase:
         base = '''
             SELECT MID, UID, Name, Value, COMMENT, DataType, Unit, Size,
                    Min, Max, Description, ALIASES, ModifiedDateTime,
-                   ModificationComment, Who, Users, Source
+                   ModificationComment, Who, Users, Source, CsvFile
             FROM calibration
             WHERE (Deleted = 0 OR Deleted IS NULL)
         '''
@@ -479,7 +721,7 @@ class CalibrationDatabase:
         sql = '''
             SELECT MID, UID, Name, Value, COMMENT, DataType, Unit, Size,
                    Min, Max, Description, ALIASES, ModifiedDateTime,
-                   ModificationComment, Who, Users, Source
+                   ModificationComment, Who, Users, Source, CsvFile
             FROM calibration
             WHERE ''' + ' AND '.join(clauses) + ' ORDER BY Name'
         cur.execute(sql, args)
@@ -492,7 +734,7 @@ class CalibrationDatabase:
         cur.execute('''
             SELECT MID, UID, Name, Value, COMMENT, DataType, Unit, Size,
                    Min, Max, Description, ALIASES, ModifiedDateTime,
-                   ModificationComment, PreviousValues, Who, Users, Source
+                   ModificationComment, PreviousValues, Who, Users, Source, CsvFile
             FROM calibration WHERE Deleted = 0 OR Deleted IS NULL
         ''')
         cols = [d[0] for d in cur.description]
@@ -506,6 +748,13 @@ class CalibrationDatabase:
         if not param.name:
             print("Error: Parameter name is required.")
             return False
+        if param.file is None and self.is_multi_file():
+            # CLI-added parameters go to the project file (first writable one)
+            primary = self.primary_file()
+            if primary is None:
+                raise CalDbError("All registered files are read-only -- nowhere to add "
+                                 f"'{param.name}'. Register a writable file with 'caldb file add'.")
+            param = param._replace(file=primary['path'])
         uid = prefix + param.name
         mid = hashlib.md5(uid.encode()).hexdigest()
         cur = self.conn.cursor()
@@ -527,14 +776,14 @@ class CalibrationDatabase:
                 INSERT INTO calibration
                     (MID, UID, Name, Value, COMMENT, DataType, Unit, Size,
                      Min, Max, Description, ALIASES, ModifiedDateTime,
-                     ModificationComment, PreviousValues, Deleted, Who, Users, Source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                     ModificationComment, PreviousValues, Deleted, Who, Users, Source, CsvFile)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
             ''', (mid, uid, param.name, param.value, param.comment,
                   param.datatype, param.unit, param.size,
                   param.min_val, param.max_val, param.description,
                   param.aliases, datetime.now().isoformat(),
                   param.mod_comment, '',
-                  param.who, param.users, param.source))
+                  param.who, param.users, param.source, param.file))
             self._insert_history(cur, param.name, 'add',
                                  new_value=param.value, new_comment=param.comment,
                                  sync_comment=param.mod_comment)
@@ -559,8 +808,9 @@ class CalibrationDatabase:
         if not existing:
             print(f"Parameter '{param.name}' not found. Use add to create.")
             return False
-
         cols = [d[0] for d in cur.description]
+        self._check_writable(cur, param.name)
+
         row = dict(zip(cols, existing))
         old_value = row['Value']
         old_prev = row['PreviousValues'] or ''
@@ -609,6 +859,7 @@ class CalibrationDatabase:
             return False
         cols = [d[0] for d in cur.description]
         r = dict(zip(cols, row))
+        self._check_writable(cur, r['Name'])
         old_name = r['Name']
         aliases = r['ALIASES']
         aliases = f"{aliases};{old_name}" if aliases else old_name
@@ -634,6 +885,7 @@ class CalibrationDatabase:
         if row is None:
             print(f"Parameter '{name}' not found.")
             return False
+        self._check_writable(cur, name)
         old_value, old_comment = row
         self._insert_history(cur, name, 'delete',
                              old_value=old_value, old_comment=old_comment,
@@ -653,8 +905,11 @@ class CalibrationDatabase:
     # Sync
     # ------------------------------------------------------------------
 
-    def compute_diff(self, csv_file):
+    def compute_diff(self, csv_file=None):
         """Compute the diff between a CSV and the current DB state.
+
+        csv_file None -> all registered files of a multi-file database, read as
+        one set (see load_registered_params; raises DuplicateParameterError).
 
         Returns a dict:
           csv_params: {name: CalibrationParameter}  (all rows from CSV)
@@ -664,7 +919,10 @@ class CalibrationDatabase:
                      'old_comment', 'new_comment', 'param'}, ...]
           deleted: [{'name', 'old_value', 'old_comment'}, ...]
         """
-        csv_params = _load_csv_params(csv_file)
+        if csv_file is None:
+            csv_params = self.load_registered_params()
+        else:
+            csv_params = _load_csv_params(csv_file)
         db_params = self._get_all_active()
 
         added = [csv_params[n] for n in csv_params if n not in db_params]
@@ -682,7 +940,8 @@ class CalibrationDatabase:
                 _f(p.description) != _f(db_row.get('Description')) or
                 _f(p.who)         != _f(db_row.get('Who'))         or
                 _f(p.users)       != _f(db_row.get('Users'))       or
-                _f(p.source)      != _f(db_row.get('Source'))
+                _f(p.source)      != _f(db_row.get('Source'))      or
+                _file_differs(p.file, db_row.get('CsvFile'))
             )
 
         changed = []
@@ -743,7 +1002,8 @@ class CalibrationDatabase:
                 _f(a['description']) != _f(b['description']) or
                 _f(a['who'])         != _f(b['who'])         or
                 _f(a['users'])       != _f(b['users'])       or
-                _f(a['source'])      != _f(b['source'])
+                _f(a['source'])      != _f(b['source'])      or
+                _file_differs(b['file'], a['file'])
             )
 
         added = [
@@ -815,13 +1075,13 @@ class CalibrationDatabase:
                     INSERT INTO calibration
                         (MID, UID, Name, Value, COMMENT, DataType, Unit, Size,
                          Min, Max, Description, ALIASES, ModifiedDateTime,
-                         ModificationComment, PreviousValues, Deleted, Who, Users, Source)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                         ModificationComment, PreviousValues, Deleted, Who, Users, Source, CsvFile)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                 ''', (mid, uid, p.name, p.value, p.comment,
                       p.datatype, p.unit, p.size,
                       p.min_val, p.max_val, p.description,
                       None, datetime.now().isoformat(), comment, '',
-                      p.who, p.users, p.source))
+                      p.who, p.users, p.source, p.file))
                 self._insert_history(cur, p.name, 'add',
                                      new_value=p.value, new_comment=p.comment,
                                      sync_comment=comment)
@@ -850,12 +1110,12 @@ class CalibrationDatabase:
                 SET Value = ?, COMMENT = ?, DataType = ?, Unit = ?, Size = ?,
                     Min = ?, Max = ?, Description = ?,
                     ModifiedDateTime = ?, ModificationComment = ?, PreviousValues = ?,
-                    Who = ?, Users = ?, Source = ?
+                    Who = ?, Users = ?, Source = ?, CsvFile = COALESCE(?, CsvFile)
                 WHERE Name = ?
             ''', (p.value, p.comment, p.datatype, p.unit, p.size,
                   p.min_val, p.max_val, p.description,
                   datetime.now().isoformat(), comment, prev_values,
-                  p.who, p.users, p.source, name))
+                  p.who, p.users, p.source, p.file, name))
             applied_changed.append(name)
 
         # Metadata-only changes (value/comment unchanged) — update + record
@@ -866,10 +1126,11 @@ class CalibrationDatabase:
             cur.execute('''
                 UPDATE calibration
                 SET DataType = ?, Unit = ?, Size = ?, Min = ?, Max = ?,
-                    Description = ?, Who = ?, Users = ?, Source = ?
+                    Description = ?, Who = ?, Users = ?, Source = ?,
+                    CsvFile = COALESCE(?, CsvFile)
                 WHERE Name = ?
             ''', (p.datatype, p.unit, p.size, p.min_val, p.max_val,
-                  p.description, p.who, p.users, p.source, name))
+                  p.description, p.who, p.users, p.source, p.file, name))
             diff_str = _format_meta_diff(p, db_row)
             self._insert_history(cur, name, 'meta', new_value=diff_str,
                                  sync_comment=sync_comment)
@@ -888,11 +1149,21 @@ class CalibrationDatabase:
             ''', (datetime.now().isoformat(), name))
             applied_deleted.append(name)
 
+        # Parameters without a recorded file (single-file DB just turned
+        # multi-file, or a CLI add) take the file they were found in -- not a
+        # change worth a history row.
+        for name, p in diff['csv_params'].items():
+            if p.file is not None and name in db_params and db_params[name].get('CsvFile') is None:
+                cur.execute('UPDATE calibration SET CsvFile = ? WHERE Name = ? AND CsvFile IS NULL',
+                            (p.file, name))
+
         self.conn.commit()
         return applied_added, applied_changed, applied_deleted, applied_meta
 
-    def sync_from_csv(self, csv_file, prefix='CAL-', sync_comment='', dry_run=False):
+    def sync_from_csv(self, csv_file=None, prefix='CAL-', sync_comment='', dry_run=False):
         """Diff CSV against DB and record all changes.
+
+        csv_file None -> all registered files of a multi-file database.
         Returns (added, changed, deleted, meta_updated) lists of names.
         """
         diff = self.compute_diff(csv_file)
@@ -904,7 +1175,10 @@ class CalibrationDatabase:
             return added, changed, deleted, meta_updated
         _, _, _, applied_meta = self.apply_changes(
             diff, prefix=prefix, sync_comment=sync_comment)
-        self.store_csv_hash(csv_file)
+        if csv_file is None:
+            self.store_file_hashes()
+        else:
+            self.store_csv_hash(csv_file)
         return added, changed, deleted, applied_meta
 
     @staticmethod
@@ -988,7 +1262,7 @@ class CalibrationDatabase:
         cur.execute('''
             SELECT hv.Name, hv.Value, hv.COMMENT,
                    c.DataType, c.Unit, c.Size, c.Min, c.Max,
-                   c.Description, c.Who, c.Source
+                   c.Description, c.Who, c.Source, c.CsvFile
             FROM (
                 SELECT h.Name, h.NewValue AS Value, h.NewComment AS COMMENT
                 FROM calibration_history h
@@ -1129,8 +1403,13 @@ class CalibrationDatabase:
             return None, last_sync_time
         return current_hash == stored_hash, last_sync_time
 
-    def compute_db_to_csv_diff(self, csv_path):
+    def compute_db_to_csv_diff(self, csv_path, file=None):
         """Compute changes needed to bring the CSV in sync with the current DB.
+
+        file  registered file path (multi-file DB): only the DB parameters that
+              belong to that file are compared -- parameters without a file
+              (CLI-added) belong to the project file (primary_file); parameters
+              of an unregistered file belong to none.
 
         Returns:
           fieldnames:  list of CSV column headers (preserves format)
@@ -1154,6 +1433,13 @@ class CalibrationDatabase:
                     csv_params[p.name] = p
 
         db_params = self._get_all_active()
+        if file is not None:
+            primary = self.primary_file()
+            primary_path = primary['path'] if primary else None
+            db_params = {
+                n: r for n, r in db_params.items()
+                if (r.get('CsvFile') or primary_path) == file
+            }
 
         changed = []
         for name, p in csv_params.items():
